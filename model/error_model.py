@@ -55,6 +55,10 @@ class ClientErrorCode(StrEnum):
     CMD_UNKNOWN_DEVICE = "E-4103"
     CMD_DEVICE_MISMATCH = "E-4104"
     CMD_FIELD_MISSING = "E-4105"
+    # cmd_w 대상 주소가 devices[].write_allow 밖
+    CMD_ADDR_NOT_ALLOWED = "E-4106"
+    # cmd_w 가 timeout_ms 안에 실행되지 못해 폐기됨 (쓰기는 늦게 실행하지 않는다)
+    CMD_EXPIRED = "E-4107"
 
     UNKNOWN = "E-9001"
     CONFIG_SAVE_FAILED = "E-9002"

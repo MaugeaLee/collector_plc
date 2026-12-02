@@ -6,6 +6,8 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from client.addr import parse_addr_span
+from client.errors import ClientError
 from model.scan_model import ScanPoint
 
 
@@ -156,7 +158,30 @@ PlcSettings = Annotated[
 ]
 
 
-class ModbusTcpDevice(ModbusTcpSettings):
+class WriteAllowMixin(BaseModel):
+    """cmd_w 로 쓸 수 있는 번지 허용 목록. 비어 있으면 쓰기를 전부 거부한다.
+
+    항목은 단일(D2200) 또는 구간(D2200~D2210). 비트 표기는 허용하지 않는다.
+    """
+
+    write_allow: list[str] = Field(default_factory=list)
+
+    @field_validator("write_allow")
+    @classmethod
+    def _write_allow_valid(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v:
+            try:
+                span = parse_addr_span(raw)
+            except ClientError as e:
+                raise ValueError(f"write_allow 형식 오류: {raw} ({e.detail})") from e
+            if span.bit is not None:
+                raise ValueError(f"write_allow 는 워드 단위만 허용: {raw}")
+            out.append(raw.strip())
+        return out
+
+
+class ModbusTcpDevice(ModbusTcpSettings, WriteAllowMixin):
     """연결 + 스캔 설정을 포함한 디바이스."""
 
     device_key: str
@@ -172,7 +197,7 @@ class ModbusTcpDevice(ModbusTcpSettings):
         return _validate_device_key(v)
 
 
-class ModbusRtuDevice(ModbusRtuSettings):
+class ModbusRtuDevice(ModbusRtuSettings, WriteAllowMixin):
     device_key: str
     scan_addresses: list[str] = Field(default_factory=lambda: ["D100"])
     scan: list[ScanPoint] = Field(default_factory=list)
@@ -185,7 +210,7 @@ class ModbusRtuDevice(ModbusRtuSettings):
         return _validate_device_key(v)
 
 
-class McDevice(McSettings):
+class McDevice(McSettings, WriteAllowMixin):
     device_key: str
     scan_addresses: list[str] = Field(default_factory=lambda: ["D100"])
     scan: list[ScanPoint] = Field(default_factory=list)
@@ -198,7 +223,7 @@ class McDevice(McSettings):
         return _validate_device_key(v)
 
 
-class XgtDevice(XgtSettings):
+class XgtDevice(XgtSettings, WriteAllowMixin):
     device_key: str
     # 폴백 빈 목록. 블록 모드면 publish 점, 점단위면 개별 읽기 목록
     scan_addresses: list[str] = Field(default_factory=list)

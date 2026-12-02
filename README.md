@@ -161,6 +161,58 @@ Edge PLC 수집기. `devices[]`마다 워커 스레드로 PLC를 주기 스캔�
 | `SET_DEVICE` | 구현 | `device_setup` 전체 교체 + 재연결 |
 | `READ_ONCE` / `STOP` | 미구현 | ACK `E-4102` |
 
+### `cmd_w` CONTROL_COMMAND (D번지 1워드 쓰기)
+
+상위(미들웨어)가 허용된 D번지 한 워드에 값을 쓴다.
+
+- 구독 토픽: `middleware.gateway.cmd_w` (SUB prefix `middleware.gateway.cmd_` 로 cmd_r 과 함께 받는다)
+- 응답: `collector.plc.{device_key}.ack` (`ref_msg_id` = 요청 `msg_id`)
+- `msg_type`: `"cmd_w"`, `msg_body` (`MsgCmdWDTO`)
+
+```json
+{
+  "msg_id": "…",
+  "gateway_address": "gateway",
+  "collector_address": "plc-modbus-tcp-1",
+  "msg_type": "cmd_w",
+  "timestamp_ms": 0,
+  "msg_body": {
+    "device_key": "plc-modbus-tcp-1",
+    "action": "CONTROL_COMMAND",
+    "command": [{ "addr": "D2200", "value": 1 }],
+    "timeout_ms": 3000
+  }
+}
+```
+
+| 규칙 | 내용 |
+|------|------|
+| 허용 주소 | `plc_setting.json` 의 `devices[].write_allow` (예: `["D2200~D2210"]`). **비어 있으면 쓰기는 전부 거부**한다 |
+| 항목 수 | 최대 1건 (`WRITE_MAX_ITEMS`) |
+| 주소 | 단일 워드만. 비트(`D100.5`)·구간(`D100~101`)은 거부 (`E-4001`) |
+| 값 | -32768 ~ 65535 (16bit). 범위 밖은 거부 (`E-4101`) |
+| 만료 | 수신 시각 + `timeout_ms` 안에 실행하지 못하면 쓰지 않고 `E-4107` |
+| 중복 | 같은 `msg_id` 는 한 번만 쓴다. 재수신 시 이전 ACK 만 다시 보낸다 (최근 128건 기억) |
+| 연결 | PLC 미연결이면 큐에 쌓지 않고 즉시 `E-1001`. 쓰는 도중 연결 오류면 성공으로 보고하지 않는다 |
+| 지원 모드 | `modbus_tcp`, `modbus_rtu`, `mc`. `xgt` 는 쓰기 미구현 (`E-4001`) |
+
+ACK: 성공이면 `status: "ok"`, `code: "S-0000"`, `results[].error: null`.
+요청 결함(주소 허용 밖, 값 범위 등)은 `status: "rejected"`, 그 외 쓰기 실패는 `"error"`.
+`results[]` 에 항목별 오류 코드(`E-4106` 등)가 실린다.
+
+실행은 디바이스 워커 스레드가 스캔 사이에 같은 PLC 연결로 한다. 대기 중이면 스캔 주기를 기다리지 않고 바로 깨어난다.
+
+| 코드 | 의미 |
+|------|------|
+| `E-4106` | `write_allow` 밖의 주소 |
+| `E-4107` | `timeout_ms` 초과로 폐기 |
+
+로컬 확인 (collector 실행 중, 미들웨어는 끈 상태):
+
+```bash
+python tester/send_write.py plc-modbus-tcp-1 D2200 1
+```
+
 ### 구현 참조
 
 | 파일 | 역할 |
@@ -379,10 +431,10 @@ collector는 MC `0x4031`을 `E-2203(ADDR_OUT_OF_RANGE)`로 처리한다.
 | `client/addr.py` | 주소 파싱, 워드.비트(0–9, A–F), 구간 |
 | `client/modbus_map.py` | Modbus D/R → index 변환 |
 | `client/mc_client.py` | MC Protocol 디바이스 읽기/쓰기 |
-| `daemon.py` | 스캔·`cmd_r`·`read_addr` / `write_addr` |
+| `daemon.py` | 스캔·`cmd_r`·`cmd_w`·`read_addr` / `write_addr` |
 | `model/client_model.py` | `ModbusMapSettings`, 디바이스 스키마 |
 | `model/scan_model.py` | Scan SSOT (`ScanPoint`) |
-| `model/protocol_model.py` | `cmd_r` / `data` 와이어 DTO |
+| `model/protocol_model.py` | `cmd_r` / `cmd_w` / `data` 와이어 DTO |
 
 ---
 

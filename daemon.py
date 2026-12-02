@@ -9,9 +9,11 @@ devices[] 각각에 대해 워커 스레드를 띄워
 from __future__ import annotations
 
 import logging
+import queue
 import signal
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Literal
 from uuid import UUID, uuid4
@@ -19,6 +21,7 @@ from uuid import UUID, uuid4
 from pydantic import TypeAdapter, ValidationError
 
 from client.addr import (
+    addr_in_ranges,
     apply_word_bit,
     as_signed16,
     as_unsigned16,
@@ -50,6 +53,7 @@ from model.protocol_model import (
     MsgAckStatusEnum,
     MsgCmdREnum,
     MsgCmdRDTO,
+    MsgCmdWDTO,
     MsgCmdWEnum,
     MsgDataDTO,
     MsgHealthDTO,
@@ -73,6 +77,27 @@ _zmq: ZeroMqClient | None = None
 _device_adapter = TypeAdapter(DeviceSettings)
 
 
+# cmd_w 한 번에 쓸 수 있는 항목 수. 현재는 1워드만 허용한다.
+WRITE_MAX_ITEMS = 1
+# 워커 큐에 쌓아 둘 수 있는 cmd_w 수
+WRITE_QUEUE_MAX = 32
+# 중복 수신(재전송) 방지용으로 기억할 최근 cmd_w ACK 수
+WRITE_DEDUPE_MAX = 128
+
+
+@dataclass
+class PendingWrite:
+    """검증을 통과해 워커 스레드가 실행할 cmd_w 한 건."""
+
+    msg_id: UUID
+    gateway_address: str
+    device_key: str
+    action: MsgCmdWEnum
+    items: list[MsgWriteItemDTO]
+    # time.monotonic() 기준. 이 시각을 넘기면 실행하지 않고 폐기한다.
+    deadline: float
+
+
 @dataclass
 class DeviceSlot:
     """디바이스 워커가 공유하는 최신 설정·리로드 신호."""
@@ -80,6 +105,17 @@ class DeviceSlot:
     device: DeviceSettings
     lock: threading.Lock = field(default_factory=threading.Lock)
     reload: threading.Event = field(default_factory=threading.Event)
+    # PLC 클라이언트는 워커 스레드만 만진다. cmd_w 는 이 큐로 넘겨 워커가 실행한다.
+    write_queue: "queue.Queue[PendingWrite]" = field(
+        default_factory=lambda: queue.Queue(maxsize=WRITE_QUEUE_MAX)
+    )
+    write_event: threading.Event = field(default_factory=threading.Event)
+    # 워커가 PLC에 연결돼 스캔 루프를 도는 동안만 set
+    connected: threading.Event = field(default_factory=threading.Event)
+    # 워커 스레드 전용: msg_id → 최근 ACK (같은 cmd_w 재수신 시 다시 쓰지 않고 ACK만 재발행)
+    recent_write_acks: "OrderedDict[UUID, MsgAckDTO]" = field(
+        default_factory=OrderedDict
+    )
 
 
 def _on_signal(signum, frame):
@@ -123,17 +159,22 @@ def _as_error_code(value: str | None) -> ClientErrorCode:
 
 
 def _sleep_interruptible(
-    seconds: float, wake: threading.Event | None = None
+    seconds: float,
+    wake: threading.Event | None = None,
+    also: threading.Event | None = None,
 ) -> None:
-    """종료 시그널(및 선택적 wake)에 끊길 수 있게 짧게 나눠 잔다."""
+    """종료 시그널(및 선택적 wake/also)에 끊길 수 있게 짧게 나눠 잔다."""
     deadline = time.monotonic() + max(0.0, seconds)
+    step = 0.05 if also is not None else 0.2
     while _running:
         if wake is not None and wake.is_set():
+            break
+        if also is not None and also.is_set():
             break
         remain = deadline - time.monotonic()
         if remain <= 0:
             break
-        time.sleep(min(0.2, remain))
+        time.sleep(min(step, remain))
 
 
 def _safe_close(client: BaseClient) -> None:
@@ -660,6 +701,7 @@ def _emit_cmd_ack(
     action: MsgCmdREnum | MsgCmdWEnum,
     code: ClientErrorCode = ClientErrorCode.OK,
     reason: str | None = None,
+    results: list[MsgWriteItemDTO] | None = None,
 ) -> None:
     status = _ack_status(code)
     emit_ack(
@@ -672,7 +714,7 @@ def _emit_cmd_ack(
             code=code,
             reason=reason or (None if code.is_ok else code.label),
             applied_ms=now_ms() if status is MsgAckStatusEnum.OK else None,
-            results=None,
+            results=results,
         ),
         gateway_address=gateway_address,
     )
@@ -937,6 +979,324 @@ def _handle_cmd_r(
     )
 
 
+def _emit_cmd_w_body_invalid_ack(cfg: Settings, header: ProtocolHeaderDTO) -> None:
+    """cmd_w 본문 파싱 실패 ACK. action조차 못 읽으면 로그만 남긴다."""
+    raw_action = (header.msg_body or {}).get("action")
+    try:
+        action = MsgCmdWEnum(raw_action)
+    except ValueError:
+        logger.warning("cmd_w action 판별 불가, ack 생략: %r", raw_action)
+        return
+    _emit_cmd_ack(
+        cfg,
+        gateway_address=header.gateway_address,
+        ref_msg_id=header.msg_id,
+        device_key=header.collector_address,
+        action=action,
+        code=ClientErrorCode.CMD_BODY_INVALID,
+    )
+
+
+def _check_write_item(
+    device: DeviceSettings, item: MsgWriteItemDTO
+) -> ClientError | None:
+    """쓰기 항목 한 건의 요청 단계 검증. 통과하면 None.
+
+    1워드 쓰기만 허용한다: 단일 워드 주소, 비트·구간 표기 불가, 값은 16bit 범위.
+    """
+    try:
+        span = parse_addr_span(item.addr)
+    except ClientError as e:
+        return e
+    if span.end != span.start or span.bit is not None:
+        return ClientError(
+            ClientErrorCode.UNSUPPORTED_ADDR,
+            f"단일 워드 주소만 쓸 수 있음 (비트·구간 불가): {item.addr}",
+        )
+    if not -0x8000 <= item.value <= 0xFFFF:
+        return ClientError(
+            ClientErrorCode.CMD_BODY_INVALID,
+            f"값이 16bit 범위 밖(-32768~65535): {item.value}",
+        )
+    if not addr_in_ranges(item.addr, device.write_allow):
+        return ClientError(
+            ClientErrorCode.CMD_ADDR_NOT_ALLOWED,
+            f"write_allow 밖의 주소: {item.addr}",
+        )
+    return None
+
+
+def _handle_cmd_w(
+    cfg: Settings,
+    slots: dict[str, DeviceSlot],
+    header: ProtocolHeaderDTO,
+) -> None:
+    """cmd_w 를 검증하고 통과하면 워커 큐에 넣는다. 실제 PLC 쓰기와 ACK 는 워커가 낸다."""
+    received = time.monotonic()
+    try:
+        body = MsgCmdWDTO.model_validate(header.msg_body)
+    except ValidationError as e:
+        logger.warning("cmd_w body invalid: %s", e)
+        _emit_cmd_w_body_invalid_ack(cfg, header)
+        return
+
+    def reject(
+        code: ClientErrorCode,
+        reason: str | None = None,
+        results: list[MsgWriteItemDTO] | None = None,
+    ) -> None:
+        logger.warning(
+            "[%s] cmd_w rejected msg_id=%s %s(%s) %s",
+            body.device_key,
+            header.msg_id,
+            code.value,
+            code.label,
+            reason or "",
+        )
+        _emit_cmd_ack(
+            cfg,
+            gateway_address=header.gateway_address,
+            ref_msg_id=header.msg_id,
+            device_key=body.device_key,
+            action=body.action,
+            code=code,
+            reason=reason,
+            results=results,
+        )
+
+    if body.device_key != header.collector_address:
+        reject(
+            ClientErrorCode.CMD_DEVICE_MISMATCH,
+            f"body.device_key={body.device_key}",
+        )
+        return
+
+    slot = slots.get(body.device_key)
+    if slot is None:
+        reject(ClientErrorCode.CMD_UNKNOWN_DEVICE)
+        return
+
+    if body.action is not MsgCmdWEnum.CONTROL_COMMAND:
+        reject(ClientErrorCode.CMD_UNSUPPORTED_ACTION)
+        return
+
+    if not body.command:
+        reject(ClientErrorCode.CMD_FIELD_MISSING, "command 비어 있음")
+        return
+    if len(body.command) > WRITE_MAX_ITEMS:
+        reject(
+            ClientErrorCode.CMD_BODY_INVALID,
+            f"command 는 최대 {WRITE_MAX_ITEMS}건",
+        )
+        return
+    if body.timeout_ms <= 0:
+        reject(ClientErrorCode.CMD_BODY_INVALID, "timeout_ms 는 양수")
+        return
+
+    with slot.lock:
+        device = slot.device.model_copy(deep=True)
+
+    if device.mode == "xgt":
+        reject(ClientErrorCode.UNSUPPORTED_ADDR, "xgt 모드는 쓰기 미지원")
+        return
+
+    # 항목별 검증. 하나라도 어긋나면 전체를 거부하고 어느 항목인지 results 에 싣는다.
+    checked: list[MsgWriteItemDTO] = []
+    first_err: ClientError | None = None
+    for item in body.command:
+        err = _check_write_item(device, item)
+        if err is not None and first_err is None:
+            first_err = err
+        checked.append(
+            MsgWriteItemDTO(
+                addr=item.addr,
+                value=item.value,
+                error=err.code.value if err is not None else None,
+            )
+        )
+    if first_err is not None:
+        reject(first_err.code, first_err.detail or None, results=checked)
+        return
+
+    if not slot.connected.is_set():
+        # PLC 연결이 없으면 큐에 쌓지 않고 바로 실패로 알린다 (뒤늦게 실행되는 쓰기 방지)
+        _emit_cmd_ack(
+            cfg,
+            gateway_address=header.gateway_address,
+            ref_msg_id=header.msg_id,
+            device_key=body.device_key,
+            action=body.action,
+            code=ClientErrorCode.CONNECT_FAILED,
+            reason="PLC 미연결",
+            results=[
+                MsgWriteItemDTO(
+                    addr=i.addr, value=i.value, error=ClientErrorCode.CONNECT_FAILED.value
+                )
+                for i in body.command
+            ],
+        )
+        return
+
+    pending = PendingWrite(
+        msg_id=header.msg_id,
+        gateway_address=header.gateway_address,
+        device_key=body.device_key,
+        action=body.action,
+        items=[MsgWriteItemDTO(addr=i.addr, value=i.value) for i in body.command],
+        deadline=received + body.timeout_ms / 1000.0,
+    )
+    try:
+        slot.write_queue.put_nowait(pending)
+    except queue.Full:
+        _emit_cmd_ack(
+            cfg,
+            gateway_address=header.gateway_address,
+            ref_msg_id=header.msg_id,
+            device_key=body.device_key,
+            action=body.action,
+            code=ClientErrorCode.TIMEOUT,
+            reason="cmd_w 큐 가득",
+        )
+        return
+    slot.write_event.set()
+
+
+def _remember_write_ack(slot: DeviceSlot, msg_id: UUID, ack: MsgAckDTO) -> None:
+    """워커 전용: 최근 ACK 를 기억한다 (오래된 것부터 버림)."""
+    slot.recent_write_acks[msg_id] = ack
+    while len(slot.recent_write_acks) > WRITE_DEDUPE_MAX:
+        slot.recent_write_acks.popitem(last=False)
+
+
+def _ack_pending_write(
+    cfg: Settings,
+    slot: DeviceSlot,
+    cmd: PendingWrite,
+    ack: MsgAckDTO,
+) -> None:
+    """워커 전용: cmd_w 결과 ACK 를 발행하고 중복 방지용으로 기억한다."""
+    _remember_write_ack(slot, cmd.msg_id, ack)
+    emit_ack(cfg, ack, gateway_address=cmd.gateway_address)
+
+
+def _failed_write_ack(
+    cmd: PendingWrite, code: ClientErrorCode, reason: str
+) -> MsgAckDTO:
+    """실행하지 않은 cmd_w 의 실패 ACK."""
+    return MsgAckDTO(
+        ref_msg_id=cmd.msg_id,
+        device_key=cmd.device_key,
+        action=cmd.action,
+        status=_ack_status(code),
+        code=code,
+        reason=reason,
+        applied_ms=None,
+        results=[
+            MsgWriteItemDTO(addr=i.addr, value=i.value, error=code.value)
+            for i in cmd.items
+        ],
+    )
+
+
+def _fail_pending_writes(
+    cfg: Settings, slot: DeviceSlot, code: ClientErrorCode, reason: str
+) -> None:
+    """큐에 남은 cmd_w 를 실행하지 않고 전부 실패 ACK 로 비운다."""
+    slot.write_event.clear()
+    while True:
+        try:
+            cmd = slot.write_queue.get_nowait()
+        except queue.Empty:
+            return
+        _ack_pending_write(cfg, slot, cmd, _failed_write_ack(cmd, code, reason))
+
+
+def _process_write_commands(
+    cfg: Settings, slot: DeviceSlot, client: BaseClient
+) -> ClientError | None:
+    """워커 스레드: 대기 중인 cmd_w 를 PLC 에 쓰고 ACK 를 낸다.
+
+    연결 오류가 나면 그 오류를 돌려준다 (호출측이 재연결). 남은 큐는 실패 ACK 로 비운다.
+    """
+    # 비우기 전에 먼저 clear: 그 사이 들어온 건 아래 루프가 가져가거나 다음 wake 로 이어진다.
+    slot.write_event.clear()
+    while True:
+        try:
+            cmd = slot.write_queue.get_nowait()
+        except queue.Empty:
+            return None
+
+        cached = slot.recent_write_acks.get(cmd.msg_id)
+        if cached is not None:
+            logger.info(
+                "[%s] cmd_w duplicate msg_id=%s → ack 재발행",
+                cmd.device_key,
+                cmd.msg_id,
+            )
+            emit_ack(cfg, cached, gateway_address=cmd.gateway_address)
+            continue
+
+        if time.monotonic() > cmd.deadline:
+            logger.warning(
+                "[%s] cmd_w expired msg_id=%s (실행 안 함)",
+                cmd.device_key,
+                cmd.msg_id,
+            )
+            _ack_pending_write(
+                cfg,
+                slot,
+                cmd,
+                _failed_write_ack(
+                    cmd,
+                    ClientErrorCode.CMD_EXPIRED,
+                    ClientErrorCode.CMD_EXPIRED.label,
+                ),
+            )
+            continue
+
+        try:
+            results = write_items(client, cmd.items)
+        except ClientError as e:
+            logger.error(
+                "[%s] cmd_w write failed (reconnect) msg_id=%s: %s(%s) %s",
+                cmd.device_key,
+                cmd.msg_id,
+                e.code.value,
+                e.code.label,
+                e.detail or e,
+            )
+            # 쓰기가 PLC 에 반영됐는지 알 수 없다. 성공으로 보고하지 않는다.
+            _ack_pending_write(
+                cfg,
+                slot,
+                cmd,
+                _failed_write_ack(cmd, e.code, e.detail or e.code.label),
+            )
+            _fail_pending_writes(
+                cfg,
+                slot,
+                ClientErrorCode.CONNECT_FAILED,
+                "PLC 연결 오류로 취소",
+            )
+            return e
+
+        ack = build_write_ack(
+            ref_msg_id=cmd.msg_id,
+            device_key=cmd.device_key,
+            action=cmd.action,
+            results=results,
+        )
+        logger.info(
+            "[%s] cmd_w msg_id=%s gateway=%s %s → %s",
+            cmd.device_key,
+            cmd.msg_id,
+            cmd.gateway_address,
+            [(r.addr, r.value, r.error) for r in results],
+            ack.status.value,
+        )
+        _ack_pending_write(cfg, slot, cmd, ack)
+
+
 def _dispatch_sub(
     cfg: Settings,
     slots: dict[str, DeviceSlot],
@@ -954,7 +1314,7 @@ def _dispatch_sub(
         _handle_cmd_r(cfg, slots, header)
         return
     if header.msg_type is MsgTypeEnum.CMD_W:
-        # 처리 로직은 아직 없음 — 수신 로그만
+        _handle_cmd_w(cfg, slots, header)
         return
     if header.msg_type in (MsgTypeEnum.ACK, MsgTypeEnum.HEALTH):
         # collector는 보통 PUB만 하지만, SUB로 들어오면 로그만
@@ -1014,9 +1374,22 @@ def run_device(cfg: Settings, slot: DeviceSlot) -> None:
                 device, client = _rebuild_client(slot, client)
                 continue
 
+            slot.connected.set()
             while _running:
                 if slot.reload.is_set():
                     device, client = _rebuild_client(slot, client)
+                    break
+
+                # cmd_w: 스캔 사이에 같은 스레드·같은 연결로 쓴다 (PLC 세션 동시 접근 방지)
+                write_err = _process_write_commands(cfg, slot, client)
+                if write_err is not None:
+                    _emit_device_health(
+                        cfg,
+                        device.device_key,
+                        device_ok=False,
+                        reason=write_err.code.value,
+                    )
+                    _safe_close(client)
                     break
 
                 with slot.lock:
@@ -1060,7 +1433,18 @@ def run_device(cfg: Settings, slot: DeviceSlot) -> None:
                 elapsed = time.monotonic() - started
                 remain = period_s - elapsed
                 if remain > 0 and _running:
-                    _sleep_interruptible(remain, wake=slot.reload)
+                    _sleep_interruptible(
+                        remain, wake=slot.reload, also=slot.write_event
+                    )
+
+            # 연결 루프를 벗어남(재연결/리로드/종료): 남은 cmd_w 는 실행하지 않고 실패 처리
+            slot.connected.clear()
+            _fail_pending_writes(
+                cfg,
+                slot,
+                ClientErrorCode.CONNECT_FAILED,
+                "PLC 연결 종료로 취소",
+            )
     finally:
         _safe_close(client)
         logger.info("[%s] worker stop", device.device_key)

@@ -178,3 +178,18 @@ def words_to_ascii(
                 return "".join(chars)
             chars.append(chr(b))
     return "".join(chars)
+
+
+def addr_in_ranges(addr: str, ranges: list[str]) -> bool:
+    """단일 워드 주소가 허용 구간 목록 안에 있는지 (디바이스 코드 일치 + 번호 포함).
+
+    ranges 항목은 단일(D2200) 또는 구간(D2200~D2210). 비트 표기는 구간으로 쓸 수 없다.
+    """
+    target = parse_addr_span(addr)
+    for raw in ranges:
+        span = parse_addr_span(raw)
+        if span.kind != target.kind:
+            continue
+        if span.start <= target.start and target.end <= span.end:
+            return True
+    return False
